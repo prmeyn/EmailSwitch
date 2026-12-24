@@ -21,7 +21,9 @@ namespace EmailSwitch.Tests
 		/// <summary>Indexes are created on first use, so a read has to happen first.</summary>
 		private static async Task<List<BsonDocument>> IndexesAfterFirstUse(EmailSwitchIntegrationFixture fixture, EmailSwitchDbService? dbService = null)
 		{
-			await (dbService ?? fixture.DbService).GetLatestSession("user@example.com");
+			dbService ??= fixture.DbService;
+			await dbService.GetLatestSession("user@example.com");
+			await dbService.IndexesSettled;
 
 			using var cursor = await fixture.Database
 				.GetCollection<EmailSwitchSession>(nameof(EmailSwitchSession))

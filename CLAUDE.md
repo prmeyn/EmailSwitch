@@ -206,11 +206,12 @@ Non-obvious, and each of these has caused a real bug:
   `FormatException`. `VerifyOTP` catches it; `StoredTokenCompatibilityTests` pins it and will fail if
   upstream ever adds `[BsonIgnoreExtraElements]`, at which point the workaround can go.
 
-All three indexes — the compound `EmailId` + `ExpiryTimeUTC` lookup, the sparse unique `LiveClaimKey`,
-and the `ExpiryTimeUTC` TTL — are created together on first use behind a gate
-(`EmailSwitchDbService.EnsureSessionIndex`), not in the constructor, so building the DI container
-never blocks on the network. A failed attempt is not cached, so a transient outage does not leave the
-collection permanently unindexed.
+The indexes are created in the background on first use (`EmailSwitchDbService.CreateIndexes`, run by
+`BackgroundIndexes`), not in the constructor, so building the DI container never blocks on the network.
+One attempt runs at a time and a failed one is retried after a minute. Callers must **not** each try in
+turn: during an outage they queued behind one another, a full driver timeout each. Only opening a
+session waits for the attempt, because it relies on the unique `LiveClaimKey` index. Tests await
+`IndexesSettled` before reading indexes or dropping the database.
 
 ## Configuration and startup
 

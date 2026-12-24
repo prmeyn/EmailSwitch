@@ -183,10 +183,7 @@ namespace EmailSwitch.Tests
 		public async Task Concurrent_first_sends_open_exactly_one_session()
 		{
 			await using var fixture = new EmailSwitchIntegrationFixture();
-			// The claim index is created on first use, and this test is about what happens without a
-			// prior read, so make sure it exists before racing.
-			await fixture.DbService.GetLatestSession(Email);
-
+			// No read first: opening a session waits for the unique index itself.
 			var sessions = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => CreateSession(fixture)));
 
 			Assert.All(sessions, session => Assert.NotNull(session));
