@@ -252,6 +252,12 @@ namespace EmailSwitch.Database
 			// out could never open another one.
 			await ReleaseStaleClaim(emailPendingVerification.ToString(), _emailSwitchInitializer.EmailControls.MaximumFailedAttemptsToVerify);
 
+			if (!await IsUnderSessionLimit(emailPendingVerification))
+			{
+				_logger.LogWarning("Not opening a session for {Email}: it has opened the maximum of {MaximumUnverifiedSessionsPerHour} in an hour without verifying one.", emailPendingVerification, _emailSwitchInitializer.EmailControls.MaximumUnverifiedSessionsPerHour);
+				return null;
+			}
+
 			// The session id is needed to mint the token and to build the logo URL, so it is settled
 			// before the session itself is constructed.
 			var sessionId = Guid.NewGuid().ToString();
@@ -311,6 +317,33 @@ namespace EmailSwitch.Database
 			}
 
 			return latestSession;
+		}
+
+		/// <summary>
+		/// Whether this address may open another session. The attempt limit is per session, so without
+		/// this a guesser asks for a new code and gets a fresh set of guesses. Sessions whose code never
+		/// went out are left out, so a provider outage does not lock out everyone who retried during it.
+		/// </summary>
+		private async Task<bool> IsUnderSessionLimit(EmailIdentifier email)
+		{
+			var maximum = _emailSwitchInitializer.EmailControls.MaximumUnverifiedSessionsPerHour;
+			if (maximum <= 0)
+			{
+				return true;
+			}
+
+			var filter = Builders<EmailSwitchSession>.Filter;
+			var opened = await _emailSwitchSessionCollection.CountDocumentsAsync(
+				filter.And(
+					Filter(email),
+					filter.Eq(session => session.SuccessfullyVerifiedTimestampUTC, null),
+					filter.Gt(session => session.StartTimeUTC, DateTime.UtcNow.AddHours(-1)),
+					filter.Or(
+						filter.ElemMatch(session => session.SentAttempts, attempt => attempt.SentSuccessfully),
+						filter.Gt(session => session.VerificationAttemptsCount, 0))),
+				new CountOptions { Limit = maximum });
+
+			return opened < maximum;
 		}
 
 		/// <summary>

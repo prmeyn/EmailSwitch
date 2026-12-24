@@ -127,6 +127,91 @@ namespace EmailSwitch.Tests
 			Assert.True((await spent.Service.VerifyOTP(Host.Email, spent.Brevo.Codes.Single())).Verified);
 		}
 
+		// -------------------------------------------------------------- the limit per address
+
+		private static async Task UseUpSession(Host host)
+		{
+			Assert.True((await host.Send()).IsSent);
+			for (var i = 0; i < 3; i++)
+			{
+				Assert.False((await host.Service.VerifyOTP(Host.Email, "wrong")).Verified);
+			}
+		}
+
+		/// <summary>
+		/// The attempt limit is per session, so without this a guesser asked for another code and got a
+		/// fresh set of guesses. The fifth, still allowed, has to work.
+		/// </summary>
+		[Fact]
+		public async Task By_default_the_sixth_unverified_session_in_an_hour_is_refused()
+		{
+			await using var host = new Host(rounds: 1);
+			for (var i = 0; i < 5; i++)
+			{
+				await UseUpSession(host);
+			}
+			var sent = host.EmailsSent;
+
+			var refused = await host.Send();
+
+			Assert.False(refused.IsSent);
+			Assert.Equal(6, refused.OtpLength);
+			// Plus-addressing reaches the same inbox, so it is the same address here.
+			Assert.False((await host.Send("user+tag@example.com")).IsSent);
+			Assert.Equal(sent, host.EmailsSent);
+
+			Assert.True((await host.Send("someone.else@example.com")).IsSent);
+		}
+
+		[Fact]
+		public async Task Verified_sessions_do_not_count()
+		{
+			await using var host = new Host(rounds: 1, sessionLimit: 1);
+			for (var i = 0; i < 3; i++)
+			{
+				Assert.True((await host.Send()).IsSent);
+				Assert.True((await host.Service.VerifyOTP(Host.Email, host.Brevo.Codes[^1])).Verified);
+			}
+		}
+
+		/// <summary>A provider outage must not lock out everyone who retried during it.</summary>
+		[Fact]
+		public async Task Sessions_whose_code_never_went_out_do_not_count()
+		{
+			await using var host = new Host(rounds: 1, sessionLimit: 1);
+			host.Brevo.StatusCode = host.Resend.StatusCode = HttpStatusCode.InternalServerError;
+			for (var i = 0; i < 2; i++)
+			{
+				Assert.False((await host.Send()).IsSent);
+				await host.Age(TimeSpan.Zero);
+			}
+
+			host.Brevo.StatusCode = HttpStatusCode.OK;
+			Assert.True((await host.Send()).IsSent);
+		}
+
+		[Fact]
+		public async Task Sessions_older_than_an_hour_do_not_count()
+		{
+			await using var host = new Host(rounds: 1, sessionLimit: 1);
+			await UseUpSession(host);
+			Assert.False((await host.Send()).IsSent);
+
+			await host.Age(TimeSpan.FromMinutes(61));
+
+			Assert.True((await host.Send()).IsSent);
+		}
+
+		[Fact]
+		public async Task Zero_turns_the_limit_off()
+		{
+			await using var host = new Host(rounds: 1, sessionLimit: 0);
+			for (var i = 0; i < 7; i++)
+			{
+				await UseUpSession(host);
+			}
+		}
+
 		private sealed class Host : IAsyncDisposable
 		{
 			internal const string Email = "user@example.com";
@@ -138,12 +223,13 @@ namespace EmailSwitch.Tests
 			internal Provider Resend { get; } = new("""{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}""");
 			internal IMongoDatabase Database { get; }
 
-			internal Host(byte rounds)
+			internal Host(byte rounds, int? sessionLimit = null)
 			{
 				var connectionString = Environment.GetEnvironmentVariable("MONGODB_CONNECTION_STRING") ?? "mongodb://localhost:27017";
 				var settings = TestHost.BaseSettings(connectionString).WithBrevo().WithResend().WithPriority("Brevo", "Resend");
 				settings["MongoDbSettings:DatabaseName"] = _databaseName;
 				settings["EmailSwitchSettings:Controls:MaxRoundRobinAttempts"] = rounds.ToString();
+				settings["EmailSwitchSettings:Controls:MaximumUnverifiedSessionsPerHour"] = sessionLimit?.ToString();
 				_provider = TestHost.Build(settings, resendHandler: Resend, brevoHandler: Brevo);
 				Database = _provider.GetRequiredService<MongoDbService.MongoService>().Database;
 			}
@@ -151,12 +237,19 @@ namespace EmailSwitch.Tests
 			internal EmailSwitchService Service => _provider.GetRequiredService<EmailSwitchService>();
 			internal int EmailsSent => Brevo.Codes.Count + Resend.Codes.Count;
 
-			internal Task<Common.DTOs.EmailSwitchResponseSendOTP> Send() => Service.SendOTP(
-				Email,
+			internal Task<Common.DTOs.EmailSwitchResponseSendOTP> Send(string email = Email) => Service.SendOTP(
+				email,
 				[new MobileNumber { CountryIsoCodeString = "DK", CountryPhoneCode = "45", PhoneNumber = "87654321" }],
 				["other@example.com"],
 				[],
 				UserAgent.WebBrowser);
+
+			/// <summary>Times out every session and moves its start back.</summary>
+			internal Task Age(TimeSpan by) => Database.GetCollection<EmailSwitchSession>(nameof(EmailSwitchSession)).UpdateManyAsync(
+				_ => true,
+				Builders<EmailSwitchSession>.Update
+					.Set(session => session.StartTimeUTC, DateTime.UtcNow - by)
+					.Set(session => session.ExpiryTimeUTC, DateTime.UtcNow.AddSeconds(-1)));
 
 			internal Task<EmailSwitchSession> Session() => Database.GetCollection<EmailSwitchSession>(nameof(EmailSwitchSession)).Find(_ => true).SingleAsync();
 			internal Task<BsonDocument> RawSession() => Database.GetCollection<BsonDocument>(nameof(EmailSwitchSession)).Find(new BsonDocument()).SingleAsync();

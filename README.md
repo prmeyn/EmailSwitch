@@ -44,8 +44,13 @@ that the code is refused and a new one is needed, whoever made the guesses.
 
 The send budget is just as strict: a slot is taken before each send, so parallel requests, on one
 server or several, cannot send more than it allows. A request that finds every slot taken by others
-waits up to 15 seconds and reports their result. Both limits are per session, not per address, so
-rate-limit sends per address and per caller in your app.
+waits up to 15 seconds and reports their result. Both limits are per session.
+
+Sessions are limited per address: one that has opened **5** in an hour without verifying any gets no
+more until the oldest is an hour old, and `SendOTP` returns `IsSent = false`. Verified sessions don't
+count, and neither do ones whose code never went out. Set `MaximumUnverifiedSessionsPerHour` to change
+it. Anyone who can request codes for an address can use its allowance up, so still rate-limit callers
+in your app.
 
 Sessions are kept as an audit record for `SessionRetentionDays` after they expire — 90 days by
 default — and are then removed automatically by a MongoDB TTL index. Expired *tokens* are cleaned up
@@ -348,6 +353,7 @@ for the actual send.
 | `EmailSwitchSettings:Controls:MaxRoundRobinAttempts` | no | `1` | Times the priority list repeats. `Priority.Count × MaxRoundRobinAttempts` is the total emails one session may send. |
 | `EmailSwitchSettings:Controls:MaximumFailedAttemptsToVerify` | no | `3` | Wrong guesses before the session dies. |
 | `EmailSwitchSettings:Controls:SessionTimeoutInSeconds` | no | `240` | **Minimum 30.** Below that, startup fails. |
+| `EmailSwitchSettings:Controls:MaximumUnverifiedSessionsPerHour` | no | `5` | Sessions one address may open in an hour without verifying any. `0` or less turns the limit off. |
 | `EmailSwitchSettings:Controls:SessionRetentionDays` | no | `90` | Days a session is kept after it expires, then removed by a TTL index. `0` or less keeps them indefinitely. |
 | `EmailSwitchSettings:SendGrid:From` | if SendGrid used | — | Sender address; also used as reply-to. |
 | `EmailSwitchSettings:SendGrid:Password` | if SendGrid used | — | Your SendGrid **API key**. Keep it in a secret store. |

@@ -13,6 +13,12 @@
 		public int SessionRetentionDays { get; init; }
 
 		/// <summary>
+		/// How many sessions one address may open in an hour without verifying any of them. Counts only
+		/// sessions whose code went out or was guessed at. Zero or less turns it off.
+		/// </summary>
+		public int MaximumUnverifiedSessionsPerHour { get; init; }
+
+		/// <summary>
 		/// Providers in the order they should be tried, which is what makes this the priority list.
 		///
 		/// A <see cref="List{T}"/> rather than a <see cref="HashSet{T}"/>: a set does not promise
