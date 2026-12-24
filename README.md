@@ -39,17 +39,29 @@ not a new one. The session ends when it is verified, when `SessionTimeoutInSecon
 after `MaximumFailedAttemptsToVerify` wrong guesses.
 
 Verification is atomic: of two concurrent requests submitting the same correct code, exactly one
-succeeds. A wrong guess leaves the code usable, so an attacker cannot lock the legitimate holder out
-by guessing.
+succeeds. A wrong guess leaves the code usable until `MaximumFailedAttemptsToVerify` is reached. After
+that the code is refused and a new one is needed, whoever made the guesses.
+
+The send budget is just as strict: a slot is taken before each send, so parallel requests, on one
+server or several, cannot send more than it allows. A request that finds every slot taken by others
+waits up to 15 seconds and reports their result. Both limits are per session, not per address, so
+rate-limit sends per address and per caller in your app.
 
 Sessions are kept as an audit record for `SessionRetentionDays` after they expire — 90 days by
 default — and are then removed automatically by a MongoDB TTL index. Expired *tokens* are cleaned up
 by MongoDbTokenManager separately.
 
-The rendered email is held on the session only while a resend could still need it, and is dropped as
-soon as the code is verified or the send budget is spent. It carries the code in cleartext, so it
-must not sit in the audit record for the retention period — what survives is the session's
-timestamps and its send attempts, not the code or the contact details the body listed.
+The rendered email carries the code in cleartext, along with the contact details you passed in, so
+it is not part of the session. It is held in a collection of its own, `EmailSwitchRenderedEmail`,
+only while a resend could still need it: it is deleted as soon as the code is verified or the send
+budget is spent, and by a TTL index within about a minute of the code expiring. What survives is the
+session's timestamps and its send attempts.
+
+> **Upgrading from 10.5.9 or earlier:** the email used to be stored in the session, where an
+> abandoned one kept it for `SessionRetentionDays`. Sessions in flight keep working, but don't run
+> old and new versions side by side: an old version cannot resend a session a new one opened. Emails
+> already left in old sessions stay until those sessions are removed. To clear them at once, unset
+> `SendOTPEmail` on expired documents in `EmailSwitchSession`.
 
 ## Getting started
 
@@ -396,9 +408,9 @@ queue falls through to a real provider if one is configured after it.
   index gives time-based expiry, not erasure of one person's data on request.
 - **The code is not kept — in *your* storage.** MongoDbTokenManager stores only a hash of it, and the
   rendered email that contains it in cleartext is dropped as soon as it can no longer be needed — on
-  verification, or once the send budget is spent. It is still readable in the sessions collection for
-  the few minutes in between, so treat that collection as holding secrets even though nothing retains
-  them. This guarantee stops at your infrastructure: whichever provider you route through is handed
+  verification, once the send budget is spent, or when the code expires. It is still readable in the
+  `EmailSwitchRenderedEmail` collection for the few minutes in between, so treat that collection as
+  holding secrets even though nothing retains them. This guarantee stops at your infrastructure: whichever provider you route through is handed
   the rendered email, code included, and retains it on its own schedule and in its own dashboard.
   That is true of SendGrid and Resend alike, and it is not something EmailSwitch can shorten.
 - **Read the code off the log, not the database,** if you are scripting against `DevConsole`. It is

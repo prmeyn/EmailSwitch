@@ -34,6 +34,52 @@ namespace EmailSwitch.Tests
 				.Find(Builders<EmailSwitchSession>.Filter.Eq(session => session.SessionId, sessionId))
 				.FirstOrDefaultAsync();
 
+		/// <summary>What SendOTP does around one provider call.</summary>
+		private static async Task SpendSlot(EmailSwitchIntegrationFixture fixture, string sessionId)
+		{
+			var emailProvider = await fixture.DbService.TryClaimSendSlot(sessionId);
+			Assert.NotNull(emailProvider);
+			await fixture.DbService.RegisterSendAttempt(sessionId, new AttemptDetailsSendOTP(DateTime.UtcNow, emailProvider.Value, true));
+		}
+
+		/// <summary>
+		/// A session in flight when this version is deployed still carries its own email. It must be
+		/// resendable, and lose the email once that is no longer needed.
+		/// </summary>
+		[Fact]
+		public async Task A_session_carrying_its_own_email_is_still_sent_and_then_loses_it()
+		{
+			await using var fixture = new EmailSwitchIntegrationFixture();
+			var session = await CreateSession(fixture);
+			var content = await fixture.DbService.GetRenderedEmail(session!);
+			await fixture.Database.DropCollectionAsync("EmailSwitchRenderedEmail", TestContext.Current.CancellationToken);
+			await fixture.Database.GetCollection<EmailSwitchSession>(nameof(EmailSwitchSession)).UpdateOneAsync(
+				s => s.SessionId == session!.SessionId,
+				Builders<EmailSwitchSession>.Update.Set(s => s.SendOTPEmail, content),
+				cancellationToken: TestContext.Current.CancellationToken);
+
+			var legacy = await Reload(fixture, session!.SessionId);
+			Assert.Equal(content!.PlainTextContent, (await fixture.DbService.GetRenderedEmail(legacy))!.PlainTextContent);
+
+			await fixture.DbService.StartSendBudget(session.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid]));
+			await SpendSlot(fixture, session.SessionId);
+			Assert.Null((await Reload(fixture, session.SessionId)).SendOTPEmail);
+		}
+
+		[Fact]
+		public async Task A_started_or_spent_budget_is_never_refilled()
+		{
+			await using var fixture = new EmailSwitchIntegrationFixture();
+			var session = await CreateSession(fixture);
+			var budget = new Queue<EmailProvider>([EmailProvider.SendGrid]);
+
+			await fixture.DbService.StartSendBudget(session!.SessionId, budget);
+			await SpendSlot(fixture, session.SessionId);
+			await fixture.DbService.StartSendBudget(session.SessionId, budget);
+
+			Assert.Null(await fixture.DbService.TryClaimSendSlot(session.SessionId));
+		}
+
 		/// <summary>
 		/// The lockout. The send budget draining used to count as expiry, so once a resend spent the
 		/// last slot the code already in the user's inbox stopped verifying.
@@ -46,10 +92,8 @@ namespace EmailSwitch.Tests
 			Assert.NotNull(session);
 
 			// Exactly what SendOTP persists once the final slot is spent.
-			await fixture.DbService.RegisterSendAttempts(
-				session!.SessionId,
-				new Queue<EmailProvider>(),
-				[new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true)]);
+			await fixture.DbService.StartSendBudget(session!.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid]));
+			await SpendSlot(fixture, session.SessionId);
 
 			var reloaded = await fixture.DbService.GetLatestSession(Email);
 
@@ -90,8 +134,9 @@ namespace EmailSwitch.Tests
 			await using var fixture = new EmailSwitchIntegrationFixture(maximumFailedAttemptsToVerify: 250);
 			var session = await CreateSession(fixture);
 
-			// Stands in for SendOTP having loaded the session before the provider call.
-			var budgetAsRead = session!.EmailProvidersQueue;
+			// Stands in for SendOTP having taken a slot and called the provider.
+			await fixture.DbService.StartSendBudget(session!.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid]));
+			Assert.Equal(EmailProvider.SendGrid, await fixture.DbService.TryClaimSendSlot(session.SessionId));
 
 			// Recorded server side while that send is notionally still awaiting its provider.
 			await fixture.DbService.RegisterFailedVerificationAttempt(session.SessionId);
@@ -100,10 +145,7 @@ namespace EmailSwitch.Tests
 			await fixture.DbService.RegisterSuccessfulVerification(session.SessionId);
 
 			// The send now completes and writes what it knows.
-			await fixture.DbService.RegisterSendAttempts(
-				session.SessionId,
-				new Queue<EmailProvider>(budgetAsRead ?? new Queue<EmailProvider>()),
-				[new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true)]);
+			await fixture.DbService.RegisterSendAttempt(session.SessionId, new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true));
 
 			var reloaded = await Reload(fixture, session.SessionId);
 
@@ -123,10 +165,7 @@ namespace EmailSwitch.Tests
 
 			const int concurrentSends = 10;
 			await Task.WhenAll(Enumerable.Range(0, concurrentSends).Select(_ =>
-				fixture.DbService.RegisterSendAttempts(
-					session!.SessionId,
-					new Queue<EmailProvider>(),
-					[new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true)])));
+				fixture.DbService.RegisterSendAttempt(session!.SessionId, new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true))));
 
 			var reloaded = await Reload(fixture, session!.SessionId);
 
@@ -263,12 +302,12 @@ namespace EmailSwitch.Tests
 		{
 			await using var fixture = new EmailSwitchIntegrationFixture();
 			var session = await CreateSession(fixture);
-			Assert.NotNull((await Reload(fixture, session!.SessionId)).SendOTPEmail);
+			Assert.NotNull(await fixture.DbService.GetRenderedEmail(session!));
 
-			await fixture.DbService.RegisterSuccessfulVerification(session.SessionId);
+			await fixture.DbService.RegisterSuccessfulVerification(session!.SessionId);
 
 			var reloaded = await Reload(fixture, session.SessionId);
-			Assert.Null(reloaded.SendOTPEmail);
+			Assert.Null(await fixture.DbService.GetRenderedEmail(reloaded));
 			// The rest of the audit record survives.
 			Assert.NotNull(reloaded.SuccessfullyVerifiedTimestampUTC);
 			Assert.Equal(session.SessionId, reloaded.SessionId);
@@ -282,13 +321,11 @@ namespace EmailSwitch.Tests
 			await using var fixture = new EmailSwitchIntegrationFixture();
 			var session = await CreateSession(fixture);
 
-			await fixture.DbService.RegisterSendAttempts(
-				session!.SessionId,
-				new Queue<EmailProvider>(),
-				[new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true)]);
+			await fixture.DbService.StartSendBudget(session!.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid]));
+			await SpendSlot(fixture, session.SessionId);
 
 			var reloaded = await Reload(fixture, session.SessionId);
-			Assert.Null(reloaded.SendOTPEmail);
+			Assert.Null(await fixture.DbService.GetRenderedEmail(reloaded));
 			Assert.Single(reloaded.SentAttempts);
 		}
 
@@ -302,12 +339,10 @@ namespace EmailSwitch.Tests
 			await using var fixture = new EmailSwitchIntegrationFixture();
 			var session = await CreateSession(fixture);
 
-			await fixture.DbService.RegisterSendAttempts(
-				session!.SessionId,
-				new Queue<EmailProvider>([EmailProvider.SendGrid]),
-				[new AttemptDetailsSendOTP(DateTime.UtcNow, EmailProvider.SendGrid, true)]);
+			await fixture.DbService.StartSendBudget(session!.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid, EmailProvider.SendGrid]));
+			await SpendSlot(fixture, session.SessionId);
 
-			Assert.NotNull((await Reload(fixture, session.SessionId)).SendOTPEmail);
+			Assert.NotNull(await fixture.DbService.GetRenderedEmail(session));
 		}
 
 		/// <summary>
@@ -320,13 +355,14 @@ namespace EmailSwitch.Tests
 		{
 			await using var fixture = new EmailSwitchIntegrationFixture();
 			var session = await CreateSession(fixture);
-			await fixture.DbService.RegisterSendAttempts(session!.SessionId, new Queue<EmailProvider>(), []);
+			await fixture.DbService.StartSendBudget(session!.SessionId, new Queue<EmailProvider>([EmailProvider.SendGrid]));
+			await SpendSlot(fixture, session.SessionId);
 
 			// Still returned for verification - that goes through the token, not the body.
 			var reloaded = await fixture.DbService.GetLatestSession(Email);
 
 			Assert.NotNull(reloaded);
-			Assert.Null(reloaded!.SendOTPEmail);
+			Assert.Null(await fixture.DbService.GetRenderedEmail(reloaded!));
 		}
 
 		// ------------------------------------------------------------------ the attempt cap
@@ -503,8 +539,9 @@ namespace EmailSwitch.Tests
 			Assert.NotNull(session);
 			// Null rather than empty: SendOTP reads that as "budget not built yet".
 			Assert.Null(session!.EmailProvidersQueue);
-			Assert.NotNull(session.SendOTPEmail);
-			Assert.Contains("Verification Code", session.SendOTPEmail!.PlainTextContent);
+			var renderedEmail = await fixture.DbService.GetRenderedEmail(session);
+			Assert.NotNull(renderedEmail);
+			Assert.Contains("Verification Code", renderedEmail.PlainTextContent);
 		}
 
 		[Fact]
