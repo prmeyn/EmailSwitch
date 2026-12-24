@@ -110,6 +110,8 @@ Constraints that are load-bearing, each with a test:
   two redeliveries arriving together would otherwise both pass a membership test and both send.
   `ModifiedCount > 0` is the claim; no accompanying filter, since the operator already guarantees it.
   Measured at ten concurrent redeliveries yielding exactly one claim.
+- **A report can arrive before its send is recorded.** The endpoint answers 200, so it would not come again;
+  an id nobody has seen is given 3 seconds to appear (`DeliveryFailoverService.FindSession`).
 - **The event key includes the event name**, not just the message id, so a message that legitimately
   produces two different terminal events is not silently reduced to one.
 - **`deferred`, `softBounce` and `spam` are not terminal.** The first two are retried by the provider,
@@ -153,7 +155,7 @@ Non-obvious, and each of these has caused a real bug:
   counter. Do not reintroduce an `UpdateSession(session)`.
 - **The attempt cap is claimed before the guess is checked, not counted after.**
   `TryReserveVerificationAttempt` is a `findAndModify` that tests the limit and `$inc`s
-  `VerificationAttemptsCount` in one operation; a refused claim never reaches `ConsumeAndValidate`.
+  `VerificationAttemptsCount` in one operation; a refused claim never reaches the token.
   Reading the session, testing `HasNotExpired` and counting afterwards is check-then-act — measured
   at **16 concurrent guesses admitted against a cap of 3** on a local single-node MongoDB, and the
   window scales with provider latency. `HasNotExpired` is advisory only; it describes the session as
@@ -161,6 +163,10 @@ Non-obvious, and each of these has caused a real bug:
   MongoDbTokenManager 10.2.0 deleted its own `MAXIMUM_ATTEMPTS = 5`.
 - **Log an address only through `ForLog()`** (`Common/LogPrivacy.cs`), and exceptions and anything a provider
   says through its overloads: rejections, bounce reasons and duplicate key errors quote the recipient.
+- **Marking the session is what makes a code count once,** not the token. `VerifyOTP` calls `Validate`, then
+  `RegisterSuccessfulVerification`, whose filter lets one caller through, and only then discards the token.
+  Using the token up first left a live session with a dead code when the server stopped in between, and
+  every resend repeated that code.
 - **Sessions per address are limited too** (`IsUnderSessionLimit`), because the attempt cap is per session
   and a new session means new guesses. It counts only sessions whose code went out or was guessed at,
   so a provider outage locks nobody out.

@@ -270,13 +270,17 @@ namespace EmailSwitch
 					{
 						expired = false;
 
-						// ConsumeAndValidate claims the token in a single hash-matched delete, so two
-						// concurrent requests holding the same correct OTP cannot both succeed. A wrong
-						// guess leaves the token in place for the legitimate holder to still use.
-						verified = await _tokenService.ConsumeAndValidate(session.SessionId, token: OTP);
-						if (verified)
+						// Marking the session is what makes a code work only once: of two concurrent
+						// requests holding the same correct one, the server lets a single one mark it. The
+						// token goes afterwards. Using the token up first meant that a server stopping in
+						// between left a live session whose code was gone, and every resend repeated it.
+						if (await _tokenService.Validate(session.SessionId, token: OTP))
 						{
-							await _emailSwitchDbService.RegisterSuccessfulVerification(session.SessionId);
+							verified = await _emailSwitchDbService.RegisterSuccessfulVerification(session.SessionId);
+							if (verified)
+							{
+								await DiscardToken(session.SessionId);
+							}
 						}
 						else
 						{
@@ -293,10 +297,8 @@ namespace EmailSwitch
 				// the current one, which surfaces here as a FormatException. Report a failed
 				// verification rather than letting it escape to the caller as a server error.
 				//
-				// Deliberately not resetting verified: ConsumeAndValidate has already deleted the
-				// token by the time the session write runs, so failing that write must not report a
-				// correct code as wrong - the caller could never retry it. Every path that can throw
-				// before the guess is checked leaves verified false anyway.
+				// verified is only ever true once the session has been marked, which nothing after it can
+				// undo. If marking it failed, the code is still there and can be entered again.
 				_logger.LogCritical(exception.ForLog(), "Unable to verify OTP for {Email}", email.ForLog());
 
 				// Reported as expired whenever the guess could not actually be checked. A token
@@ -314,6 +316,22 @@ namespace EmailSwitch
 				Verified = verified,
 				Expired = !verified && expired
 			};
+		}
+
+		/// <summary>
+		/// Tidying only: the session is marked verified, so the token cannot be used again, and it expires
+		/// by itself. Failing to delete it must not take a verification back.
+		/// </summary>
+		private async Task DiscardToken(string sessionId)
+		{
+			try
+			{
+				await _tokenService.Consume(sessionId);
+			}
+			catch (Exception exception)
+			{
+				_logger.LogWarning(exception.ForLog(), "Verified SessionId: {SessionId} but could not delete its token; it will expire by itself.", sessionId);
+			}
 		}
 	}
 }
