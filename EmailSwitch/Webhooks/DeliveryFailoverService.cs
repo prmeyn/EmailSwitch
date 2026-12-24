@@ -78,7 +78,7 @@ namespace EmailSwitch.Webhooks
 				session.SessionId,
 				deliveryEvent.Reason);
 
-			if (session.EmailProvidersQueue is null || session.EmailProvidersQueue.Count == 0 || session.SendOTPEmail is null)
+			if (session.EmailProvidersQueue is null || session.EmailProvidersQueue.Count == 0)
 			{
 				// Expected whenever Priority names a single provider: its one slot was spent on the send
 				// that just failed, and the rendered email was retired with it. Delivery failover needs

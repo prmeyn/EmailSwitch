@@ -2,6 +2,7 @@
 using EmailSwitch.Common.DTOs;
 using EmailSwitch.Common.Logo;
 using EmailSwitch.Database.DTOs;
+using EmailSwitch.EmailTemplates.DTOs;
 using HumanLanguages;
 using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
@@ -16,6 +17,7 @@ namespace EmailSwitch.Database
 	public sealed class EmailSwitchDbService
 	{
 		private readonly IMongoCollection<EmailSwitchSession> _emailSwitchSessionCollection;
+		private readonly IMongoCollection<EmailSwitchRenderedEmail> _renderedEmailCollection;
 		private readonly EmailSwitchInitializer _emailSwitchInitializer;
 		private readonly AbstractTokenService _tokenService;
 		private readonly EmailSwitchGeneralInitializer _emailSwitchGeneralInitializer;
@@ -43,6 +45,7 @@ namespace EmailSwitch.Database
 			ILogger<EmailSwitchDbService> logger)
 		{
 			_emailSwitchSessionCollection = mongoService.Database.GetCollection<EmailSwitchSession>(nameof(EmailSwitchSession), new MongoCollectionSettings() { ReadConcern = ReadConcern.Majority, WriteConcern = WriteConcern.WMajority });
+			_renderedEmailCollection = mongoService.Database.GetCollection<EmailSwitchRenderedEmail>(nameof(EmailSwitchRenderedEmail), new MongoCollectionSettings() { ReadConcern = ReadConcern.Majority, WriteConcern = WriteConcern.WMajority });
 
 			_emailSwitchInitializer = emailSwitchInitializer;
 			_tokenService = tokenService;
@@ -70,6 +73,11 @@ namespace EmailSwitch.Database
 				{
 					return;
 				}
+
+				// First, because without it cleartext codes outlive their session. The others cost speed.
+				await _renderedEmailCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchRenderedEmail>(
+					Builders<EmailSwitchRenderedEmail>.IndexKeys.Ascending(email => email.ExpiresAtUTC),
+					new CreateIndexOptions { ExpireAfter = TimeSpan.Zero }));
 
 				// Compound, matching GetLatestSession: equality on EmailId then descending
 				// ExpiryTimeUTC, which serves both the range predicate and the sort. Left unnamed so
@@ -100,14 +108,14 @@ namespace EmailSwitch.Database
 			}
 			catch (Exception exception)
 			{
-				// A missing index costs performance, not correctness, so let the caller proceed. The
+				// Not worth refusing a sign-in over, so let the caller proceed. The
 				// attempt is not marked ready, so a transient outage does not leave the collection
 				// permanently unindexed - but the warning is logged once rather than on every query
 				// for as long as the server is unreachable.
 				if (!_indexWarningLogged)
 				{
 					_indexWarningLogged = true;
-					_logger.LogWarning(exception, "Unable to ensure the lookup index on {Collection}; queries will scan the collection.", nameof(EmailSwitchSession));
+					_logger.LogWarning(exception, "Unable to ensure the indexes on {Collection}; until they exist queries scan the collection, parallel requests can open two sessions, and expired emails are not removed.", nameof(EmailSwitchSession));
 				}
 			}
 			finally
@@ -256,14 +264,24 @@ namespace EmailSwitch.Database
 								validityInSeconds: sessionTimeoutInSeconds,
 								numberOfDigits: _emailSwitchGeneralInitializer.EmailSwitchGeneralSettings.OtpLength);
 
+			var expiryTimeUTC = startTimeUTC.AddSeconds(sessionTimeoutInSeconds);
+
 			latestSession = new EmailSwitchSession()
 			{
 				SessionId = sessionId,
 				EmailId = emailPendingVerification.ToString(),
 				LiveClaimKey = emailPendingVerification.ToString(),
 				StartTimeUTC = startTimeUTC,
-				ExpiryTimeUTC = startTimeUTC.AddSeconds(sessionTimeoutInSeconds),
-				SendOTPEmail = EmailTemplates.TemplateCreator.CreateSendOTPEmail(
+				ExpiryTimeUTC = expiryTimeUTC
+			};
+
+			// Before the session, so a live session always has an email to send. If the insert below loses
+			// or never happens, this ages out unused, exactly as the token does.
+			await _renderedEmailCollection.InsertOneAsync(new EmailSwitchRenderedEmail()
+			{
+				SessionId = sessionId,
+				ExpiresAtUTC = expiryTimeUTC,
+				Content = EmailTemplates.TemplateCreator.CreateSendOTPEmail(
 					emailPendingVerification: emailPendingVerification,
 					verifiedMobileNumbers: verifiedMobileNumbers,
 					verifiedEmails: verifiedEmails,
@@ -274,7 +292,7 @@ namespace EmailSwitch.Database
 					// advertised as valid in the seconds while it is expiring.
 					expiryDateTimeOffset: startTimeUTC.AddSeconds(sessionTimeoutInSeconds - 10),
 					signatureLogoUri: new Uri(_settingsService.BaseUri, EmailSignatureLogoEndpoint.EmailSignatureLogoRelativeUrl(sessionId)))
-			};
+			});
 
 			try
 			{
@@ -356,47 +374,71 @@ namespace EmailSwitch.Database
 		private FilterDefinition<EmailSwitchSession> Filter(EmailIdentifier emailPendingVerification) => Builders<EmailSwitchSession>.Filter.Eq(t => t.EmailId, emailPendingVerification.ToString());
 
 		/// <summary>
-		/// Records the outcome of a send: what is left of the budget, and the attempts just made.
-		///
-		/// Deliberately a targeted update rather than replacing the whole document. SendOTP reads the
-		/// session, then awaits a provider over the network before writing, and a full replace reverted
-		/// everything the server recorded in that window - a failed verification push, the verified
-		/// stamp, a logo render. Losing brute-force increments that way is precisely what
-		/// <see cref="RegisterFailedVerificationAttempt"/> exists to avoid, so the send path must not
-		/// reintroduce it.
-		///
-		/// Not an upsert. The session is always inserted by GetOrCreateAndGetLatestSession before this
-		/// runs, so a filter that matches nothing means the session has since been reaped by the
-		/// retention TTL index - and a reaped session must stay reaped rather than be written back.
+		/// Gives a session its send budget, unless a parallel request already has. Null means not started
+		/// and empty means spent, so only null is ever filled.
 		/// </summary>
-		internal async Task RegisterSendAttempts(string sessionId, Queue<EmailProvider> remainingBudget, IReadOnlyCollection<AttemptDetailsSendOTP> sentAttempts)
+		internal Task StartSendBudget(string sessionId, Queue<EmailProvider> budget) =>
+			_emailSwitchSessionCollection.UpdateOneAsync(
+				Builders<EmailSwitchSession>.Filter.And(
+					Filter(sessionId),
+					Builders<EmailSwitchSession>.Filter.Eq(session => session.EmailProvidersQueue, null)),
+				Builders<EmailSwitchSession>.Update.Set(session => session.EmailProvidersQueue, budget));
+
+		/// <summary>
+		/// Takes the next slot out of the send budget and returns the provider it is for, or null when
+		/// none is left or the session is finished.
+		///
+		/// Taken before the send, in one server-side operation. Reading the budget, sending, and writing
+		/// back what was left let parallel requests all send on the same slot. A server that stops in
+		/// between costs a slot, which is the safe way round for a limit.
+		/// </summary>
+		internal async Task<EmailProvider?> TryClaimSendSlot(string sessionId)
 		{
-			var update = Builders<EmailSwitchSession>.Update.Set(session => session.EmailProvidersQueue, remainingBudget);
+			var before = await _emailSwitchSessionCollection.FindOneAndUpdateAsync(
+				Builders<EmailSwitchSession>.Filter.And(
+					Filter(sessionId),
+					Builders<EmailSwitchSession>.Filter.Eq(session => session.SuccessfullyVerifiedTimestampUTC, null),
+					Builders<EmailSwitchSession>.Filter.Gt(session => session.ExpiryTimeUTC, DateTime.UtcNow),
+					Builders<EmailSwitchSession>.Filter.Exists($"{nameof(EmailSwitchSession.EmailProvidersQueue)}.0")),
+				Builders<EmailSwitchSession>.Update.PopFirst(nameof(EmailSwitchSession.EmailProvidersQueue)),
+				new FindOneAndUpdateOptions<EmailSwitchSession, EmailSwitchSession?> { ReturnDocument = ReturnDocument.Before });
 
-			if (sentAttempts.Count > 0)
-			{
-				update = Builders<EmailSwitchSession>.Update.Combine(
-					update,
-					Builders<EmailSwitchSession>.Update.PushEach(session => session.SentAttempts, sentAttempts));
-			}
-
-			if (remainingBudget.Count == 0)
-			{
-				// Nothing can send this again, so the cleartext code has no further use. Inferred from
-				// the budget rather than asked for by the caller, so it cannot be forgotten at a call
-				// site. The session stays verifiable - that goes through the token, not the body.
-				update = Builders<EmailSwitchSession>.Update.Combine(update, RetireRenderedEmail);
-			}
-
-			await _emailSwitchSessionCollection.UpdateOneAsync(Filter(sessionId), update);
+			return before?.EmailProvidersQueue?.Peek();
 		}
 
 		/// <summary>
-		/// Drops the rendered email, and with it the cleartext verification code and the recipient's
-		/// verified contact details. See <see cref="EmailSwitchSession.SendOTPEmail"/> for why it must
-		/// not outlive its usefulness.
+		/// Records one attempt, and retires the rendered email once no slot is left to send it with. The
+		/// session stays verifiable - that goes through the token, not the body.
+		///
+		/// Not an upsert. A filter that matches nothing means the session has since been reaped by the
+		/// retention TTL index, and a reaped session must stay reaped rather than be written back.
 		/// </summary>
-		private static UpdateDefinition<EmailSwitchSession> RetireRenderedEmail =>
+		internal async Task RegisterSendAttempt(string sessionId, AttemptDetailsSendOTP attempt)
+		{
+			var updated = await _emailSwitchSessionCollection.FindOneAndUpdateAsync(
+				Filter(sessionId),
+				Builders<EmailSwitchSession>.Update.Push(session => session.SentAttempts, attempt),
+				new FindOneAndUpdateOptions<EmailSwitchSession, EmailSwitchSession?> { ReturnDocument = ReturnDocument.After });
+
+			if (updated?.EmailProvidersQueue is { Count: 0 })
+			{
+				await _emailSwitchSessionCollection.UpdateOneAsync(Filter(sessionId), RetireLegacyRenderedEmail);
+				await RetireRenderedEmail(sessionId);
+			}
+		}
+
+		/// <summary>The session's rendered email, or null once it has been retired or has expired.</summary>
+		internal async Task<EmailContent?> GetRenderedEmail(EmailSwitchSession session) =>
+			session.SendOTPEmail
+			?? (await _renderedEmailCollection
+				.Find(Builders<EmailSwitchRenderedEmail>.Filter.Eq(email => email.SessionId, session.SessionId))
+				.FirstOrDefaultAsync())?.Content;
+
+		private Task RetireRenderedEmail(string sessionId) =>
+			_renderedEmailCollection.DeleteOneAsync(Builders<EmailSwitchRenderedEmail>.Filter.Eq(email => email.SessionId, sessionId));
+
+		/// <summary>For sessions written by 10.5.9 and earlier, which carry the email themselves.</summary>
+		private static UpdateDefinition<EmailSwitchSession> RetireLegacyRenderedEmail =>
 			Builders<EmailSwitchSession>.Update.Unset(session => session.SendOTPEmail);
 
 		/// <summary>
@@ -468,7 +510,7 @@ namespace EmailSwitch.Database
 
 		/// <summary>
 		/// Stamps the session verified, only if it has not been already, and retires the rendered
-		/// email in the same operation - a spent code has no reason to stay readable for the retention
+		/// email with it - a spent code has no reason to stay readable for the retention
 		/// period. ConsumeAndValidate already guarantees a single winner for the token itself; the
 		/// condition here keeps the stored timestamp honest if that ever changes.
 		/// </summary>
@@ -480,10 +522,12 @@ namespace EmailSwitch.Database
 					Builders<EmailSwitchSession>.Filter.Eq(session => session.SuccessfullyVerifiedTimestampUTC, null)),
 				Builders<EmailSwitchSession>.Update.Combine(
 					Builders<EmailSwitchSession>.Update.Set(session => session.SuccessfullyVerifiedTimestampUTC, DateTime.UtcNow),
-					RetireRenderedEmail,
+					RetireLegacyRenderedEmail,
 					// Released here rather than left for the next create to reclaim lazily: this
 					// session is finished, and the next send for this address deserves a new one.
 					Builders<EmailSwitchSession>.Update.Unset(session => session.LiveClaimKey)));
+
+			await RetireRenderedEmail(sessionId);
 		}
 
 		private static readonly string ProviderMessageIdPath =

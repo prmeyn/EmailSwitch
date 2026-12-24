@@ -78,26 +78,21 @@ namespace EmailSwitch
 
 				// Only a null queue means "not started yet". An empty one means this session has
 				// spent its send budget and must not be silently refilled.
-				Queue<EmailProvider> emailProvidersQueue =
-					session.EmailProvidersQueue ?? BuildProviderQueue(_emailSwitchInitializer.EmailControls);
-
-				if (emailProvidersQueue.Count == 0)
+				if (session.EmailProvidersQueue is null)
+				{
+					await _emailSwitchDbService.StartSendBudget(session.SessionId, BuildProviderQueue(_emailSwitchInitializer.EmailControls));
+				}
+				else if (session.EmailProvidersQueue.Count == 0 && session.SentAttempts.Count > 0)
 				{
 					_logger.LogWarning("Send budget already spent for {Email} with SessionId: {SessionId}; not sending again.", email, session.SessionId);
 					return FailedSend(session.ExpiryTimeUTC);
 				}
 
-				// The rendered email is retired once the code is verified or the budget is spent, so a
-				// live session with slots left should always still carry one. Checked rather than
-				// assumed: the field is nullable precisely because the database can have dropped it,
-				// and dereferencing it here would fail mid-send rather than reporting a failed send.
-				if (session.SendOTPEmail is null)
-				{
-					_logger.LogCritical("Session {SessionId} has no rendered email left to send to {Email}", session.SessionId, email);
-					return FailedSend(session.ExpiryTimeUTC);
-				}
-
-				responseSendOTP = await SpendBudget(email, session, emailProvidersQueue, session.SendOTPEmail);
+				// Null when parallel requests have spent the budget since the session was read, or have
+				// taken every slot and are still sending. Their email is this caller's too.
+				var sendOTPEmail = await _emailSwitchDbService.GetRenderedEmail(session);
+				responseSendOTP = (sendOTPEmail is null ? null : await SpendBudget(email, session, sendOTPEmail))
+					?? await OutcomeOfParallelSends(session);
 
 				// The session owns the deadline, and the caller needs it to show a countdown. Without
 				// this the property went back as default(DateTimeOffset) on every successful send.
@@ -119,59 +114,77 @@ namespace EmailSwitch
 		}
 
 		/// <summary>
-		/// Spends slots from <paramref name="emailProvidersQueue"/> until one provider accepts or the
-		/// budget runs out, and records what happened. Shared by the initial send and by the
-		/// delivery-failover resend so there is exactly one place that knows how a slot is spent.
-		///
-		/// Attempts are accumulated in memory and written once at the end. The session document is
-		/// never replaced wholesale, so they have to arrive as a $push rather than as a field of a
-		/// document read before the provider call.
+		/// Spends slots of the session's budget until one provider accepts or none is left, recording
+		/// each attempt as it is made. Shared by the initial send and by the delivery-failover resend so
+		/// there is exactly one place that knows how a slot is spent. Null when there was no slot to spend.
 		/// </summary>
-		private async Task<EmailSwitchResponseSendOTP?> SpendBudget(
-			EmailIdentifier email,
-			EmailSwitchSession session,
-			Queue<EmailProvider> emailProvidersQueue,
-			EmailContent sendOTPEmail)
+		private async Task<EmailSwitchResponseSendOTP?> SpendBudget(EmailIdentifier email, EmailSwitchSession session, EmailContent sendOTPEmail)
 		{
 			EmailSwitchResponseSendOTP? responseSendOTP = null;
-			var sentAttempts = new List<AttemptDetailsSendOTP>();
 
-			while (emailProvidersQueue.Count > 0)
+			// Every attempt spends one slot, success included, so a caller cannot mail the same address
+			// indefinitely by resending. Only a failure falls through to the next provider.
+			while (responseSendOTP?.IsSent != true
+				&& await _emailSwitchDbService.TryClaimSendSlot(session.SessionId) is { } emailProvider)
 			{
-				var emailProvider = emailProvidersQueue.Peek();
 				responseSendOTP = await ProviderFor(emailProvider).SendOTP(email, sendOTPEmail);
 
-				sentAttempts.Add(new AttemptDetailsSendOTP(
-					DateTime.UtcNow,
-					emailProvider,
-					responseSendOTP.IsSent,
-					responseSendOTP.ProviderMessageId));
-
-				// Every attempt spends one slot, success included, so a caller cannot mail the same
-				// address indefinitely by resending. Only a failure falls through to the next provider.
-				emailProvidersQueue.Dequeue();
-
-				if (responseSendOTP.IsSent)
+				try
 				{
-					break;
+					await _emailSwitchDbService.RegisterSendAttempt(session.SessionId, new AttemptDetailsSendOTP(
+						DateTime.UtcNow,
+						emailProvider,
+						responseSendOTP.IsSent,
+						responseSendOTP.ProviderMessageId));
+				}
+				catch (Exception exception)
+				{
+					// Contained separately, and deliberately does not change IsSent: if the email went out,
+					// reporting otherwise would invite the caller to resend and mail the recipient twice.
+					// What is lost is the audit record; the slot itself was spent before the send.
+					_logger.LogCritical(exception, "Tried to send the OTP to {Email} but could not record it against SessionId: {SessionId}.", email, session.SessionId);
 				}
 			}
 
-			try
+			return responseSendOTP;
+		}
+
+		/// <summary>As long as a caller is held waiting for someone else's send.</summary>
+		private static readonly TimeSpan _parallelSendWait = TimeSpan.FromSeconds(15);
+
+		/// <summary>
+		/// What to tell a caller who found every slot taken by requests that arrived with it: whether one
+		/// of them got the code out. Answering "not sent" while the code is on its way would have the user
+		/// start over for nothing.
+		/// </summary>
+		private async Task<EmailSwitchResponseSendOTP?> OutcomeOfParallelSends(EmailSwitchSession asRead)
+		{
+			// At least one: a budget read as empty with nothing recorded yet is a last slot still sending.
+			var slotsAsRead = Math.Max(1, asRead.EmailProvidersQueue?.Count ?? BuildProviderQueue(_emailSwitchInitializer.EmailControls).Count);
+			var deadline = DateTime.UtcNow.Add(_parallelSendWait);
+
+			while (await _emailSwitchDbService.GetSession(asRead.SessionId) is { } session)
 			{
-				await _emailSwitchDbService.RegisterSendAttempts(session.SessionId, emailProvidersQueue, sentAttempts);
-			}
-			catch (Exception exception)
-			{
-				// Contained separately, and deliberately does not change IsSent: the email really did go
-				// out, and reporting otherwise would invite the caller to resend and mail the recipient
-				// twice. What is lost is the record of the slot being spent, so the budget still shows
-				// room - which is a distinct failure from being unable to send, and is worth being able
-				// to tell apart in the logs.
-				_logger.LogCritical(exception, "Sent the OTP to {Email} but could not record it against SessionId: {SessionId}; the send budget was not decremented.", email, session.SessionId);
+				var sinceRead = session.SentAttempts.Skip(asRead.SentAttempts.Count).ToList();
+
+				if (sinceRead.Any(attempt => attempt.SentSuccessfully))
+				{
+					return new EmailSwitchResponseSendOTP()
+					{
+						IsSent = true,
+						OtpLength = _emailSwitchGeneralInitializer.EmailSwitchGeneralSettings.OtpLength
+					};
+				}
+
+				if (sinceRead.Count >= slotsAsRead || DateTime.UtcNow >= deadline)
+				{
+					break;
+				}
+
+				await Task.Delay(TimeSpan.FromMilliseconds(250));
 			}
 
-			return responseSendOTP;
+			return null;
 		}
 
 		/// <summary>
@@ -182,38 +195,21 @@ namespace EmailSwitch
 		/// the <em>same</em> code. A new code would leave two live in their inbox with no way to tell
 		/// which the session will accept, and the token behind the session has not changed anyway.
 		///
-		/// Returns whether a provider accepted the resend. False covers the ordinary cases too - a
-		/// budget already spent, and a rendered email already retired, which is what a spent budget
-		/// implies.
+		/// Returns whether a provider accepted the resend.
 		/// </summary>
 		internal async Task<bool> ResendThroughNextProvider(EmailSwitchSession session)
 		{
-			var emailProvidersQueue = session.EmailProvidersQueue;
-
-			if (emailProvidersQueue is null || emailProvidersQueue.Count == 0)
+			if (await _emailSwitchDbService.GetRenderedEmail(session) is not { } sendOTPEmail)
 			{
+				// Retired when the budget was spent or the code used, so a parallel request got here first.
 				_logger.LogWarning(
-					"Delivery failure reported for SessionId: {SessionId} but its send budget is spent; no provider left to try.",
-					session.SessionId);
-
-				return false;
-			}
-
-			if (session.SendOTPEmail is null)
-			{
-				// Retired when the budget was spent, so this should not co-occur with slots remaining.
-				// Checked rather than assumed: the field is nullable precisely because the database can
-				// have dropped it.
-				_logger.LogCritical(
 					"Delivery failure reported for SessionId: {SessionId} but no rendered email is left to resend.",
 					session.SessionId);
 
 				return false;
 			}
 
-			var responseSendOTP = await SpendBudget(session.EmailId, session, emailProvidersQueue, session.SendOTPEmail);
-
-			return responseSendOTP?.IsSent == true;
+			return (await SpendBudget(session.EmailId, session, sendOTPEmail))?.IsSent == true;
 		}
 
 		/// <summary>

@@ -22,8 +22,8 @@ MongoDbTokenManager runs on Microsoft.Testing.Platform and needs `--filter-class
 wrong one runs zero tests and exits 5 rather than erroring usefully.
 
 Part of the suite needs a reachable MongoDB (`mongodb://localhost:27017`, override with
-`MONGODB_CONNECTION_STRING`). `.github/workflows/ci.yml` provides a `mongo:8` service for this;
-`release.yml` runs no tests and needs none.
+`MONGODB_CONNECTION_STRING`). Both `ci.yml` and `release.yml` provide a `mongo:7` service
+and run the whole suite.
 
 Under `-warnaserror` the xUnit analyzers are errors too. The one that bites: **xUnit1051** fails any
 call accepting a `CancellationToken` made *directly inside a test method* without passing
@@ -62,6 +62,10 @@ This diverges from SMSwitch **on purpose**, and the divergence is the fix for a 
   gives unlimited resends.
 - **Every attempt spends a slot, success included.** Only a failure falls through to the next
   provider.
+- **A slot is taken before the send, by the server** (`TryClaimSendSlot` pops it in one
+  `findAndModify`). Reading the queue, sending and writing back the remainder let parallel requests
+  all send on one slot. A caller left without a slot reports what the others achieved
+  (`OutcomeOfParallelSends`) instead of "not sent".
 - **An empty queue does not kill the session.** `HasNotExpired` says nothing about the queue.
 
 **Failover covers rejection, not delivery — and this was a real incident, not a hypothetical.** A
@@ -92,12 +96,12 @@ are not.
 Constraints that are load-bearing, each with a test:
 
 - **It requires ≥2 providers in `Priority`.** A single-provider budget spends its only slot on the
-  send that just failed and `RegisterSendAttempts` retires the rendered email with it, so there is
+  send that just failed and `RegisterSendAttempt` retires the rendered email with it, so there is
   nothing left to resend. `A_spent_budget_cannot_be_recovered` pins that this is reported, not
   crashed on.
 - **The resend reuses the stored body, never a fresh render.** The recipient must get the *same* code;
   two live codes in one inbox is worse than none. `EmailSwitchService.ResendThroughNextProvider` reads
-  `SendOTPEmail` and shares `SpendBudget` with the normal path, so there is one place that knows how a
+  the stored email and shares `SpendBudget` with the normal path, so there is one place that knows how a
   slot is spent.
 - **`GetLiveSessionByProviderMessageId` requires `LiveClaimKey` to still be held**, on top of the
   usual liveness rules. Without that, a late bounce for a session the user already replaced would
@@ -143,7 +147,7 @@ Non-obvious, and each of these has caused a real bug:
 - **Mutate server-side, never read-modify-write.** A read-mutate-replace cycle loses increments under
   concurrency — measured at 25 concurrent failures recorded as 2. Every write to a session is a
   targeted `UpdateOne`: `RegisterFailedVerificationAttempt`, `RegisterSuccessfulVerification`,
-  `RegisterRenderRequest`, `RegisterSendAttempts`. There is deliberately **no whole-document
+  `RegisterRenderRequest`, `RegisterSendAttempt`. There is deliberately **no whole-document
   replace**. `SendOTP` used to have one, and because it read the session before a provider call and
   wrote it back after, it reverted anything recorded in that window — including the brute-force
   counter. Do not reintroduce an `UpdateSession(session)`.
@@ -161,8 +165,11 @@ Non-obvious, and each of these has caused a real bug:
   recording a success as a failure or giving the reservation back. Both the cap filter and
   `AttemptsClaimed` take the *maximum* of the two, so sessions written before the counter existed
   stay capped by their audit list across the upgrade.
-- **The rendered email is retired, and `SendOTPEmail` is nullable because of it.** It carries the code
-  in cleartext, so it is `$unset` on successful verification and when the send budget is spent.
+- **The rendered email lives in its own collection, `EmailSwitchRenderedEmail`.** It carries the code
+  in cleartext, so it is deleted on successful verification, when the send budget is spent, and by a
+  TTL index when the code expires. It cannot be part of the session, because a TTL index deletes whole
+  documents and an abandoned session kept it for the full retention. `SendOTPEmail` on the session is
+  only read, for sessions written by 10.5.9 and earlier.
   MongoDbTokenManager stores only a hash; keeping the body next to it defeated that, and retention
   kept a four-minute code readable for 90 days along with the recipient's verified numbers and
   emails. `required` was dropped with it — the BSON deserializer does not enforce `required`, so an
