@@ -91,6 +91,8 @@ namespace EmailSwitch.Tests
 
 		public async ValueTask DisposeAsync()
 		{
+			// Index creation still running would bring the database back after the drop.
+			await DbService.IndexesSettled;
 			// Deliberately unconditional: cleanup must still run when a test is cancelled or times
 			// out, otherwise the database is left behind.
 			await _mongoService.Database.Client.DropDatabaseAsync(_databaseName);

@@ -32,9 +32,7 @@ namespace EmailSwitch.Database
 		private const int IndexOptionsConflictErrorCode = 85;
 		private const int IndexKeySpecsConflictErrorCode = 86;
 
-		private readonly SemaphoreSlim _indexGate = new(1, 1);
-		private volatile bool _indexReady;
-		private volatile bool _indexWarningLogged;
+		private readonly BackgroundIndexes _indexes;
 
 		public EmailSwitchDbService(
 			MongoService mongoService,
@@ -52,75 +50,71 @@ namespace EmailSwitch.Database
 			_emailSwitchGeneralInitializer = emailSwitchGeneralInitializer;
 			_settingsService = settingsService;
 			_logger = logger;
+			_indexes = new BackgroundIndexes(
+				CreateIndexes,
+				exception => _logger.LogWarning(exception.ForLog(), "Unable to ensure the indexes on {Collection}; until they exist queries scan the collection, parallel requests can open two sessions, and expired emails are not removed.", nameof(EmailSwitchSession)));
 		}
 
+		/// <summary>Completes when the current attempt to create the indexes has ended.</summary>
+		internal Task IndexesSettled => _indexes.Ensure();
+
 		/// <summary>
-		/// Creates the session indexes on first use. Deferred out of the constructor so building the
-		/// DI container does not block on a network round trip, and a failed attempt is not cached so
-		/// a transient outage does not leave the collection permanently unindexed.
+		/// Creates every index, started by the first query and shared by all callers. Only opening a
+		/// session waits for it, because the unique index is what keeps parallel requests from opening
+		/// two; everything else is slower without its index, not wrong.
+		///
+		/// Each is tried even when another fails, so one that MongoDB refuses does not cost the rest.
 		/// </summary>
-		private async Task EnsureSessionIndex()
+		private async Task CreateIndexes()
 		{
-			if (_indexReady)
-			{
-				return;
-			}
+			var failures = new List<Exception>();
 
-			await _indexGate.WaitAsync();
-			try
+			foreach (var create in new Func<Task>[]
 			{
-				if (_indexReady)
-				{
-					return;
-				}
+				// Sparse, so it only covers sessions currently holding the claim. That is what makes
+				// creation atomic without penalising the ones that have handed it back.
+				() => _emailSwitchSessionCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchSession>(
+					Builders<EmailSwitchSession>.IndexKeys.Ascending(session => session.LiveClaimKey),
+					new CreateIndexOptions { Unique = true, Sparse = true })),
 
-				// First, because without it cleartext codes outlive their session. The others cost speed.
-				await _renderedEmailCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchRenderedEmail>(
+				// Without it cleartext codes outlive their session.
+				() => _renderedEmailCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchRenderedEmail>(
 					Builders<EmailSwitchRenderedEmail>.IndexKeys.Ascending(email => email.ExpiresAtUTC),
-					new CreateIndexOptions { ExpireAfter = TimeSpan.Zero }));
+					new CreateIndexOptions { ExpireAfter = TimeSpan.Zero })),
 
 				// Compound, matching GetLatestSession: equality on EmailId then descending
 				// ExpiryTimeUTC, which serves both the range predicate and the sort. Left unnamed so
 				// MongoDB auto-names it and recreating an existing index is a no-op.
-				var indexModel = new CreateIndexModel<EmailSwitchSession>(
+				() => _emailSwitchSessionCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchSession>(
 					Builders<EmailSwitchSession>.IndexKeys
 						.Ascending(session => session.EmailId)
-						.Descending(session => session.ExpiryTimeUTC));
-
-				await _emailSwitchSessionCollection.Indexes.CreateOneAsync(indexModel);
-
-				// Sparse, so it only covers sessions currently holding the claim. That is what makes
-				// creation atomic without penalising the ones that have handed it back.
-				await _emailSwitchSessionCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchSession>(
-					Builders<EmailSwitchSession>.IndexKeys.Ascending(session => session.LiveClaimKey),
-					new CreateIndexOptions { Unique = true, Sparse = true }));
+						.Descending(session => session.ExpiryTimeUTC))),
 
 				// Sparse: only attempts that actually recorded a provider id are worth indexing, and
 				// every attempt written before that field existed has none. Single-field, but on a
 				// different key from ExpiryTimeUTC, so FindRetentionIndexName - which requires both
 				// ElementCount == 1 and the ExpiryTimeUTC key - cannot mistake it for the TTL index.
-				await _emailSwitchSessionCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchSession>(
+				() => _emailSwitchSessionCollection.Indexes.CreateOneAsync(new CreateIndexModel<EmailSwitchSession>(
 					Builders<EmailSwitchSession>.IndexKeys.Ascending(ProviderMessageIdPath),
-					new CreateIndexOptions { Sparse = true }));
+					new CreateIndexOptions { Sparse = true })),
 
-				await EnsureRetentionIndex();
-				_indexReady = true;
-			}
-			catch (Exception exception)
+				EnsureRetentionIndex
+			})
 			{
-				// Not worth refusing a sign-in over, so let the caller proceed. The
-				// attempt is not marked ready, so a transient outage does not leave the collection
-				// permanently unindexed - but the warning is logged once rather than on every query
-				// for as long as the server is unreachable.
-				if (!_indexWarningLogged)
+				try
 				{
-					_indexWarningLogged = true;
-					_logger.LogWarning(exception.ForLog(), "Unable to ensure the indexes on {Collection}; until they exist queries scan the collection, parallel requests can open two sessions, and expired emails are not removed.", nameof(EmailSwitchSession));
+					await create();
+				}
+				catch (MongoCommandException exception)
+				{
+					// Refused by the server. Anything else - it cannot be reached - would only repeat.
+					failures.Add(exception);
 				}
 			}
-			finally
+
+			if (failures.Count > 0)
 			{
-				_indexGate.Release();
+				throw new AggregateException(failures);
 			}
 		}
 
@@ -258,6 +252,9 @@ namespace EmailSwitch.Database
 				return null;
 			}
 
+			// The unique index has to be there before the insert below can rely on it.
+			await _indexes.Ensure();
+
 			// The session id is needed to mint the token and to build the logo URL, so it is settled
 			// before the session itself is constructed.
 			var sessionId = Guid.NewGuid().ToString();
@@ -385,7 +382,7 @@ namespace EmailSwitch.Database
 
 		internal async Task<EmailSwitchSession?> GetLatestSession(EmailIdentifier emailPendingVerification)
 		{
-			await EnsureSessionIndex();
+			_ = _indexes.Ensure();
 
 			// Storing the timestamps as plain BSON dates lets the server apply the expiry and
 			// already-verified rules and do the sort, so at most a handful of documents come back.
@@ -582,7 +579,7 @@ namespace EmailSwitch.Database
 		/// </summary>
 		internal async Task<EmailSwitchSession?> GetLiveSessionByProviderMessageId(string providerMessageId)
 		{
-			await EnsureSessionIndex();
+			_ = _indexes.Ensure();
 
 			var candidates = await _emailSwitchSessionCollection
 				.Find(Builders<EmailSwitchSession>.Filter.And(
