@@ -539,14 +539,15 @@ namespace EmailSwitch.Database
 		}
 
 		/// <summary>
-		/// Stamps the session verified, only if it has not been already, and retires the rendered
-		/// email with it - a spent code has no reason to stay readable for the retention
-		/// period. ConsumeAndValidate already guarantees a single winner for the token itself; the
-		/// condition here keeps the stored timestamp honest if that ever changes.
+		/// Stamps the session verified and returns whether this call did it. Only one can: this, not the
+		/// token, is what makes a correct code count once.
+		///
+		/// The rendered email goes with it - a spent code has no reason to stay readable. Failing to delete
+		/// it does not undo the verification; it expires with the code.
 		/// </summary>
-		internal async Task RegisterSuccessfulVerification(string sessionId)
+		internal async Task<bool> RegisterSuccessfulVerification(string sessionId)
 		{
-			await _emailSwitchSessionCollection.UpdateOneAsync(
+			var result = await _emailSwitchSessionCollection.UpdateOneAsync(
 				Builders<EmailSwitchSession>.Filter.And(
 					Filter(sessionId),
 					Builders<EmailSwitchSession>.Filter.Eq(session => session.SuccessfullyVerifiedTimestampUTC, null)),
@@ -557,7 +558,21 @@ namespace EmailSwitch.Database
 					// session is finished, and the next send for this address deserves a new one.
 					Builders<EmailSwitchSession>.Update.Unset(session => session.LiveClaimKey)));
 
-			await RetireRenderedEmail(sessionId);
+			if (result.ModifiedCount == 0)
+			{
+				return false;
+			}
+
+			try
+			{
+				await RetireRenderedEmail(sessionId);
+			}
+			catch (Exception exception)
+			{
+				_logger.LogWarning(exception.ForLog(), "Verified SessionId: {SessionId} but could not delete its rendered email; it will expire by itself.", sessionId);
+			}
+
+			return true;
 		}
 
 		private static readonly string ProviderMessageIdPath =
@@ -592,6 +607,15 @@ namespace EmailSwitch.Database
 
 			return candidates.FirstOrDefault(session => session.HasNotExpired(_emailSwitchInitializer.EmailControls.MaximumFailedAttemptsToVerify));
 		}
+
+		/// <summary>
+		/// Whether any session, live or not, was sent under this id. Tells a report that came too early,
+		/// before its send was recorded, from one about a session that is simply over.
+		/// </summary>
+		internal Task<bool> IsKnownProviderMessageId(string providerMessageId) =>
+			_emailSwitchSessionCollection
+				.Find(Builders<EmailSwitchSession>.Filter.Eq(ProviderMessageIdPath, providerMessageId))
+				.AnyAsync();
 
 		/// <summary>
 		/// Claims a delivery event for this session, returning true only if it had not already been

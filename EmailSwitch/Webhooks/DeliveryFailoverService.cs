@@ -1,5 +1,6 @@
 ﻿using EmailSwitch.Common;
 using EmailSwitch.Database;
+using EmailSwitch.Database.DTOs;
 using Microsoft.Extensions.Logging;
 
 namespace EmailSwitch.Webhooks
@@ -44,7 +45,7 @@ namespace EmailSwitch.Webhooks
 
 			// Liveness, and still holding the claim, are both enforced by the lookup. A bounce for a
 			// session the user has already replaced must not resend its superseded code.
-			var session = await _emailSwitchDbService.GetLiveSessionByProviderMessageId(deliveryEvent.ProviderMessageId);
+			var session = await FindSession(deliveryEvent.ProviderMessageId);
 
 			if (session is null)
 			{
@@ -107,6 +108,31 @@ namespace EmailSwitch.Webhooks
 				deliveryEvent.EventName);
 
 			return DeliveryFailoverOutcome.ResendFailed;
+		}
+
+		private static readonly TimeSpan _recordingWait = TimeSpan.FromSeconds(3);
+
+		/// <summary>
+		/// The provider can report a failure before the send that caused it has been recorded here, and
+		/// the endpoint answers 200, so it would not come again. An id nobody has seen is therefore given
+		/// a moment to appear.
+		/// </summary>
+		private async Task<EmailSwitchSession?> FindSession(string providerMessageId)
+		{
+			var deadline = DateTime.UtcNow.Add(_recordingWait);
+
+			while (true)
+			{
+				var session = await _emailSwitchDbService.GetLiveSessionByProviderMessageId(providerMessageId);
+
+				if (session is not null || DateTime.UtcNow >= deadline || await _emailSwitchDbService.IsKnownProviderMessageId(providerMessageId))
+				{
+					// Looked up again when it is known now: it may have been recorded between the two reads.
+					return session ?? await _emailSwitchDbService.GetLiveSessionByProviderMessageId(providerMessageId);
+				}
+
+				await Task.Delay(TimeSpan.FromMilliseconds(250));
+			}
 		}
 
 		/// <summary>

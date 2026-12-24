@@ -76,7 +76,8 @@ namespace EmailSwitch.Tests
 			string environmentName = "Development",
 			ILoggerProvider? loggerProvider = null,
 			HttpMessageHandler? resendHandler = null,
-			HttpMessageHandler? brevoHandler = null)
+			HttpMessageHandler? brevoHandler = null,
+			Action<IServiceCollection>? configureServices = null)
 		{
 			var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
 
@@ -103,6 +104,8 @@ namespace EmailSwitch.Tests
 				services.AddHttpClient(BrevoInitializer.HttpClientName)
 					.ConfigurePrimaryHttpMessageHandler(() => brevoHandler);
 			}
+
+			configureServices?.Invoke(services);
 
 			return services.BuildServiceProvider();
 		}
