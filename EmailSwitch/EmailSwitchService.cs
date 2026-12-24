@@ -72,7 +72,7 @@ namespace EmailSwitch
 				// relying on the catch below to mop up a NullReferenceException further in.
 				if (session is null)
 				{
-					_logger.LogCritical("Unable to create or load a session to send an OTP to {Email}", email);
+					_logger.LogWarning("No session to send an OTP to {Email} with", email);
 					return FailedSend();
 				}
 

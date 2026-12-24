@@ -18,6 +18,12 @@ namespace EmailSwitch.Common
 		/// </summary>
 		internal const int DefaultSessionRetentionDays = 90;
 
+		/// <summary>
+		/// With three guesses a session this allows fifteen guesses an hour at one address, and still
+		/// leaves someone who keeps mistyping several fresh codes.
+		/// </summary>
+		internal const int DefaultMaximumUnverifiedSessionsPerHour = 5;
+
 		private const string ControlsSection = "EmailSwitchSettings:Controls";
 
 		public readonly EmailControls EmailControls;
@@ -44,6 +50,7 @@ namespace EmailSwitch.Common
 				SessionTimeoutInSeconds = sessionTimeoutInSeconds,
 				MaxRoundRobinAttempts = byte.TryParse(emailControlsConfig["MaxRoundRobinAttempts"], out byte maxRoundRobinAttempts) ? maxRoundRobinAttempts : (byte)1,
 				SessionRetentionDays = ReadSessionRetentionDays(emailControlsConfig, logger),
+				MaximumUnverifiedSessionsPerHour = ReadMaximumUnverifiedSessionsPerHour(emailControlsConfig, logger),
 				Priority = GetPriority(emailControlsConfig.GetRequiredSection("Priority").Get<string[]>() ?? [], logger)
 			};
 		}
@@ -81,6 +88,29 @@ namespace EmailSwitch.Common
 			}
 
 			return sessionRetentionDays;
+		}
+
+		private static int ReadMaximumUnverifiedSessionsPerHour(IConfigurationSection emailControlsConfig, ILogger logger)
+		{
+			var configured = emailControlsConfig["MaximumUnverifiedSessionsPerHour"];
+
+			if (string.IsNullOrWhiteSpace(configured))
+			{
+				return DefaultMaximumUnverifiedSessionsPerHour;
+			}
+
+			if (!int.TryParse(configured, out var maximum))
+			{
+				logger.LogWarning("EmailSwitchSettings:Controls:MaximumUnverifiedSessionsPerHour is not a number, falling back to {Default}.", DefaultMaximumUnverifiedSessionsPerHour);
+				return DefaultMaximumUnverifiedSessionsPerHour;
+			}
+
+			if (maximum <= 0)
+			{
+				logger.LogWarning("EmailSwitchSettings:Controls:MaximumUnverifiedSessionsPerHour is {Maximum}, so nothing here limits how many codes can be requested, and guessed at, for one address.", maximum);
+			}
+
+			return maximum;
 		}
 
 		private static List<EmailProvider> GetPriority(string[] configuredProviders, ILogger logger)
