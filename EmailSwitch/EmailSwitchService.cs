@@ -72,7 +72,7 @@ namespace EmailSwitch
 				// relying on the catch below to mop up a NullReferenceException further in.
 				if (session is null)
 				{
-					_logger.LogWarning("No session to send an OTP to {Email} with", email);
+					_logger.LogWarning("No session to send an OTP to {Email} with", email.ForLog());
 					return FailedSend();
 				}
 
@@ -84,7 +84,7 @@ namespace EmailSwitch
 				}
 				else if (session.EmailProvidersQueue.Count == 0 && session.SentAttempts.Count > 0)
 				{
-					_logger.LogWarning("Send budget already spent for {Email} with SessionId: {SessionId}; not sending again.", email, session.SessionId);
+					_logger.LogWarning("Send budget already spent for {Email} with SessionId: {SessionId}; not sending again.", email.ForLog(), session.SessionId);
 					return FailedSend(session.ExpiryTimeUTC);
 				}
 
@@ -103,12 +103,12 @@ namespace EmailSwitch
 
 				if (responseSendOTP == null || !responseSendOTP.IsSent)
 				{
-					_logger.LogCritical("Unable to send OTP to {Email} with SessionId: {SessionId}", email, session.SessionId);
+					_logger.LogCritical("Unable to send OTP to {Email} with SessionId: {SessionId}", email.ForLog(), session.SessionId);
 				}
 			}
 			catch (Exception exception)
 			{
-				_logger.LogCritical(exception, "Unable to send OTP to {Email} with SessionId: {SessionId}", email, session?.SessionId);
+				_logger.LogCritical(exception.ForLog(), "Unable to send OTP to {Email} with SessionId: {SessionId}", email.ForLog(), session?.SessionId);
 			}
 			return responseSendOTP ?? FailedSend(session?.ExpiryTimeUTC);
 		}
@@ -142,7 +142,7 @@ namespace EmailSwitch
 					// Contained separately, and deliberately does not change IsSent: if the email went out,
 					// reporting otherwise would invite the caller to resend and mail the recipient twice.
 					// What is lost is the audit record; the slot itself was spent before the send.
-					_logger.LogCritical(exception, "Tried to send the OTP to {Email} but could not record it against SessionId: {SessionId}.", email, session.SessionId);
+					_logger.LogCritical(exception.ForLog(), "Tried to send the OTP to {Email} but could not record it against SessionId: {SessionId}.", email.ForLog(), session.SessionId);
 				}
 			}
 
@@ -247,7 +247,7 @@ namespace EmailSwitch
 
 				if (session is null)
 				{
-					_logger.LogInformation("Session not found: Unable to verify OTP for {Email}", email);
+					_logger.LogInformation("Session not found: Unable to verify OTP for {Email}", email.ForLog());
 				}
 				else
 				{
@@ -264,7 +264,7 @@ namespace EmailSwitch
 						// Out of attempts, or the session was verified or expired between the two
 						// reads. Either way there is nothing left to guess against, so the token is
 						// never touched.
-						_logger.LogInformation("No verification attempt left: Unable to verify OTP for {Email} with SessionId: {SessionId}", email, session.SessionId);
+						_logger.LogInformation("No verification attempt left: Unable to verify OTP for {Email} with SessionId: {SessionId}", email.ForLog(), session.SessionId);
 					}
 					else
 					{
@@ -297,7 +297,7 @@ namespace EmailSwitch
 				// token by the time the session write runs, so failing that write must not report a
 				// correct code as wrong - the caller could never retry it. Every path that can throw
 				// before the guess is checked leaves verified false anyway.
-				_logger.LogCritical(exception, "Unable to verify OTP for {Email}", email);
+				_logger.LogCritical(exception.ForLog(), "Unable to verify OTP for {Email}", email.ForLog());
 
 				// Reported as expired whenever the guess could not actually be checked. A token
 				// written by MongoDbTokenManager 10.0.0 can never be read by the current one, so

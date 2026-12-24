@@ -166,7 +166,8 @@ namespace EmailSwitch.Tests
 				{
 					lock (messages)
 					{
-						messages.Add(formatter(state, exception));
+						// The exception too, as every real sink writes it.
+						messages.Add(formatter(state, exception) + (exception is null ? "" : "\n" + exception));
 					}
 				}
 			}

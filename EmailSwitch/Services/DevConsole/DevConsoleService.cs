@@ -39,7 +39,7 @@ namespace EmailSwitch.Services.DevConsole
 				// to a real provider if one is configured after this.
 				_logger.LogCritical(
 					"The DevConsole email provider must never be used in Production: refusing to send to {Email}. Configure a real provider in {SettingsName}:Controls:Priority.",
-					emailPendingVerification,
+					emailPendingVerification.ForLog(),
 					ConstantStrings.EmailSwitchSettingsName);
 
 				// OtpLength reported even on the refusal, so a caller sizing its input field off the

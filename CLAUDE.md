@@ -159,6 +159,8 @@ Non-obvious, and each of these has caused a real bug:
   window scales with provider latency. `HasNotExpired` is advisory only; it describes the session as
   loaded and cannot enforce anything. This is the **only** guard on a six digit code since
   MongoDbTokenManager 10.2.0 deleted its own `MAXIMUM_ATTEMPTS = 5`.
+- **Log an address only through `ForLog()`** (`Common/LogPrivacy.cs`), and exceptions and anything a provider
+  says through its overloads: rejections, bounce reasons and duplicate key errors quote the recipient.
 - **Sessions per address are limited too** (`IsUnderSessionLimit`), because the attempt cap is per session
   and a new session means new guesses. It counts only sessions whose code went out or was guessed at,
   so a provider outage locks nobody out.

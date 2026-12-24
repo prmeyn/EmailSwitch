@@ -78,7 +78,7 @@ namespace EmailSwitch.Services.Brevo
 			}
 			catch (Exception exception)
 			{
-				_logger.LogError(exception, "Unable to send the OTP email through Brevo.");
+				_logger.LogError(exception.ForLog(), "Unable to send the OTP email through Brevo.");
 			}
 
 			return new EmailSwitchResponseSendOTP()
@@ -104,7 +104,7 @@ namespace EmailSwitch.Services.Brevo
 			}
 			catch (Exception exception)
 			{
-				_logger.LogWarning(exception, "Brevo accepted the OTP email but its message id could not be read; delivery failover cannot cover this message.");
+				_logger.LogWarning(exception.ForLog(), "Brevo accepted the OTP email but its message id could not be read; delivery failover cannot cover this message.");
 				return null;
 			}
 		}
