@@ -1,4 +1,5 @@
-﻿using EmailSwitch.Services.Brevo;
+﻿using EmailSwitch.Common;
+using EmailSwitch.Services.Brevo;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -66,7 +67,7 @@ namespace EmailSwitch.Webhooks.Brevo
 				{
 					// Contained rather than surfaced. A 5xx earns a redelivery, and if the failure is in
 					// our own handling then redelivering it will fail the same way.
-					logger.LogCritical(exception, "Unable to handle a Brevo delivery webhook.");
+					logger.LogCritical(exception.ForLog(), "Unable to handle a Brevo delivery webhook.");
 				}
 
 				return Results.Ok();

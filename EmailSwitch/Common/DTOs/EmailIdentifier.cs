@@ -18,7 +18,7 @@ namespace EmailSwitch.Common.DTOs
 		public EmailIdentifier(string email)
 		{
 
-			if (string.IsNullOrWhiteSpace(email)) { throw new Exception($"Invalid Email>>{email}<<"); }
+			if (string.IsNullOrWhiteSpace(email)) { throw new Exception("The email address is empty."); }
 			mailAddress = new MailAddress(email.ToLowerInvariant());
 			rawValue = email;
 			mailAddress = new MailAddress($"{mailAddress.User.Split('+').First()}@{mailAddress.Host}");
@@ -26,7 +26,7 @@ namespace EmailSwitch.Common.DTOs
 		}
 		public EmailIdentifier(string email, string emailId) : this(email)
 		{
-			if (emailId.ToLowerInvariant() != idValue) { throw new Exception($"Email ID mismatch>>{emailId} != {idValue}<<"); }
+			if (emailId.ToLowerInvariant() != idValue) { throw new Exception("The email address does not match its email id."); }
 		}
 
 		public override bool Equals(object? obj)

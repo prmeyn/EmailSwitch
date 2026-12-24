@@ -115,7 +115,7 @@ namespace EmailSwitch.Database
 				if (!_indexWarningLogged)
 				{
 					_indexWarningLogged = true;
-					_logger.LogWarning(exception, "Unable to ensure the indexes on {Collection}; until they exist queries scan the collection, parallel requests can open two sessions, and expired emails are not removed.", nameof(EmailSwitchSession));
+					_logger.LogWarning(exception.ForLog(), "Unable to ensure the indexes on {Collection}; until they exist queries scan the collection, parallel requests can open two sessions, and expired emails are not removed.", nameof(EmailSwitchSession));
 				}
 			}
 			finally
@@ -254,7 +254,7 @@ namespace EmailSwitch.Database
 
 			if (!await IsUnderSessionLimit(emailPendingVerification))
 			{
-				_logger.LogWarning("Not opening a session for {Email}: it has opened the maximum of {MaximumUnverifiedSessionsPerHour} in an hour without verifying one.", emailPendingVerification, _emailSwitchInitializer.EmailControls.MaximumUnverifiedSessionsPerHour);
+				_logger.LogWarning("Not opening a session for {Email}: it has opened the maximum of {MaximumUnverifiedSessionsPerHour} in an hour without verifying one.", emailPendingVerification.ForLog(), _emailSwitchInitializer.EmailControls.MaximumUnverifiedSessionsPerHour);
 				return null;
 			}
 
@@ -311,7 +311,7 @@ namespace EmailSwitch.Database
 				// emailed, and the token minted for it is never handed out and ages out on its own.
 				// Without this both callers would send a different code to the same inbox, and only
 				// one of the two would verify.
-				_logger.LogInformation("A concurrent request already opened the live session for {Email}; reusing it rather than sending a second code.", emailPendingVerification);
+				_logger.LogInformation("A concurrent request already opened the live session for {Email}; reusing it rather than sending a second code.", emailPendingVerification.ForLog());
 
 				return await GetLatestSession(emailPendingVerification);
 			}

@@ -52,6 +52,10 @@ count, and neither do ones whose code never went out. Set `MaximumUnverifiedSess
 it. Anyone who can request codes for an address can use its allowance up, so still rate-limit callers
 in your app.
 
+Logs show an address as its first letter and domain (`j***@example.com`), also where a provider's
+rejection or a bounce reason quotes it. Follow one request by its `SessionId`. The exception is the
+`DevConsole` provider, whose purpose is to print the email.
+
 Sessions are kept as an audit record for `SessionRetentionDays` after they expire — 90 days by
 default — and are then removed automatically by a MongoDB TTL index. Expired *tokens* are cleaned up
 by MongoDbTokenManager separately.

@@ -79,7 +79,7 @@ namespace EmailSwitch.Services.Resend
 			}
 			catch (Exception exception)
 			{
-				_logger.LogError(exception, "Unable to send the OTP email through Resend.");
+				_logger.LogError(exception.ForLog(), "Unable to send the OTP email through Resend.");
 			}
 
 			return new EmailSwitchResponseSendOTP()
@@ -105,7 +105,7 @@ namespace EmailSwitch.Services.Resend
 			}
 			catch (Exception exception)
 			{
-				_logger.LogWarning(exception, "Resend accepted the OTP email but its id could not be read; delivery failover cannot cover this message.");
+				_logger.LogWarning(exception.ForLog(), "Resend accepted the OTP email but its id could not be read; delivery failover cannot cover this message.");
 				return null;
 			}
 		}

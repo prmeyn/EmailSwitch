@@ -14,7 +14,7 @@
 		{
 			try
 			{
-				return await response.Content.ReadAsStringAsync();
+				return (await response.Content.ReadAsStringAsync()).ForLog();
 			}
 			catch (Exception)
 			{

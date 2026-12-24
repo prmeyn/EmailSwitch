@@ -50,7 +50,7 @@ namespace EmailSwitch.Services.SendGrid
 					_logger.LogError(
 						"SendGrid rejected the OTP email with {StatusCode}. Response body: {SendGridResponseBody}",
 						sendEmailResponse.StatusCode,
-						await ReadBodyForLogging(sendEmailResponse));
+						(await ReadBodyForLogging(sendEmailResponse)).ForLog());
 				}
 
 				return new EmailSwitchResponseSendOTP()
@@ -64,7 +64,7 @@ namespace EmailSwitch.Services.SendGrid
 			}
 			catch (Exception exception)
 			{
-				_logger.LogError(exception, "Unable to send the OTP email through SendGrid.");
+				_logger.LogError(exception.ForLog(), "Unable to send the OTP email through SendGrid.");
 			}
 
 			return new EmailSwitchResponseSendOTP()

@@ -1,4 +1,5 @@
-﻿using EmailSwitch.Database;
+﻿using EmailSwitch.Common;
+using EmailSwitch.Database;
 using Microsoft.Extensions.Logging;
 
 namespace EmailSwitch.Webhooks
@@ -51,7 +52,7 @@ namespace EmailSwitch.Webhooks
 					"{EmailProvider} reported {EventName} for a message with no live session; nothing to fail over. Reason: {Reason}",
 					deliveryEvent.EmailProvider,
 					deliveryEvent.EventName,
-					deliveryEvent.Reason);
+					deliveryEvent.Reason.ForLog());
 
 				return DeliveryFailoverOutcome.NoLiveSession;
 			}
@@ -76,7 +77,7 @@ namespace EmailSwitch.Webhooks
 				deliveryEvent.EmailProvider,
 				deliveryEvent.EventName,
 				session.SessionId,
-				deliveryEvent.Reason);
+				deliveryEvent.Reason.ForLog());
 
 			if (session.EmailProvidersQueue is null || session.EmailProvidersQueue.Count == 0)
 			{
